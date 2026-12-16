@@ -1,0 +1,30 @@
+# OS & Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Local course slides, photos & runtime artifacts (keep folder placeholders & templates)
+data/pdfs/*
+!data/pdfs/.gitkeep
+data/photos/val/*
+!data/photos/val/.gitkeep
+data/photos/test/*
+!data/photos/test/.gitkeep
+data/manifest.csv
+
+outputs/*
+!outputs/.gitkeep
+*.pt
+*.pth
+*.onnx
+*.npy
+*.npz

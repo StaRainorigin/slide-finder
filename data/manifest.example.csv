@@ -1,0 +1,3 @@
+photo_path,pdf_file,page_num,split,note
+data/photos/val/example_01.jpg,example_course.pdf,18,val,斜拍纯文字页示例（页码从1开始）
+data/photos/test/example_02.jpg,example_course.pdf,19,test,同模板相邻页示例
