@@ -12,8 +12,8 @@ from slide_finder.evaluate import paired_change
 from slide_finder.ocr_engine import OCRResult
 from slide_finder.pdf_index import BM25, build_index, load_slides, tokenize
 from slide_finder.perspective import rectify
-from slide_finder.retriever import MODES, Retriever, ranks, reciprocal_rank_fusion
-from slide_finder.visual_model import (VISUAL_MODES, FrozenResNet, ResidualProjectionHead,
+from slide_finder.retriever import MODES, Retriever, ocr_weight, ranks, reciprocal_rank_fusion
+from slide_finder.visual_model import (DINO_MODES, RESNET_MODES, FrozenDINOv2, FrozenResNet, ResidualProjectionHead,
                                        contrastive_loss, image_tensor)
 
 
@@ -85,6 +85,17 @@ def test_contrastive_one_pair_per_slide():
         contrastive_loss(features, features, ["a", "a", "c"])
 
 
+def test_dinov2_backbone_remains_frozen():
+    model = FrozenDINOv2(pretrained=False).train()
+    assert model.training and all(not module.training for module in model.backbone.modules())
+    assert all(not parameter.requires_grad for parameter in model.backbone.parameters())
+    width, height = model.image_size
+    features = model(torch.rand(2, 3, height, width, requires_grad=True))
+    assert features.shape == (2, 7 * 384)
+    assert not features.requires_grad
+    torch.testing.assert_close(features.reshape(2, 7, 384).norm(dim=2), torch.full((2, 7), 384 ** 0.5))
+
+
 def test_perspective_quad_in_arbitrary_order():
     pixels = np.zeros((100, 130, 3), dtype=np.uint8)
     points = [(15, 20), (97, 12), (117, 83), (24, 91)]
@@ -103,9 +114,21 @@ def test_rrf_exact_full_rank_formula():
     ocr = ranks(np.array([12, 1, 0, 5]))
     assert list(visual) == [2, 1, 4, 3]
     assert list(ocr) == [1, 3, 4, 2]
-    combined = reciprocal_rank_fusion(visual, ocr)
-    assert combined[1] == pytest.approx(1 / 61 + 1 / 63)
+    combined = reciprocal_rank_fusion(visual, ocr, 0.8)
+    assert combined[1] == pytest.approx(0.2 / 5 + 0.8 / 7)
     assert np.argmax(combined) == 0
+
+
+def test_adaptive_ocr_weight():
+    assert ocr_weight(0, 0, 0) == 0
+    weak = ocr_weight(1, 2, 1)
+    tied = ocr_weight(4, 30, 30)
+    strong = ocr_weight(4, 30, 12)
+    assert 0 < weak < 0.1 < tied < strong < 1
+    visual_rank = np.array([1, 2])
+    ocr_rank = np.array([2, 1])
+    assert reciprocal_rank_fusion(visual_rank, ocr_rank, weak).argmax() == 0
+    assert reciprocal_rank_fusion(visual_rank, ocr_rank, strong).argmax() == 1
 
 
 def test_end_to_end_gallery_and_empty_ocr_fallback(indexed, monkeypatch):
@@ -113,20 +136,23 @@ def test_end_to_end_gallery_and_empty_ocr_fallback(indexed, monkeypatch):
     slides = load_slides(out_dir)
     monkeypatch.setattr(retrieval, "select_device", lambda: torch.device("cpu"))
     torch.manual_seed(22)
-    encoder = FrozenResNet(pretrained=False).eval()
-    head = ResidualProjectionHead().eval()
-    visual = out_dir / "visual"
-    visual.mkdir()
-    torch.save(dict(state=encoder.state_dict(), global_pool=False), visual / "backbone.pt")
-    (visual / "training.json").write_text(json.dumps({"gallery_slide_ids": [s["slide_id"] for s in slides]}),
-                                         encoding="utf-8")
     with torch.no_grad():
-        data = torch.stack([image_tensor(retrieval.open_rgb(out_dir / s["image_path"])) for s in slides])
-        raw = encoder(data)
-        np.save(visual / "exp01_direct.npy", F.normalize(raw, dim=1).numpy())
-        for mode in VISUAL_MODES[1:]:
-            torch.save(head.state_dict(), visual / f"{mode}.pt")
-            np.save(visual / f"{mode}.npy", head(raw).numpy())
+        for backbone, encoder_class, modes in (("resnet18", FrozenResNet, RESNET_MODES),
+                                                ("dinov2", FrozenDINOv2, DINO_MODES)):
+            encoder = encoder_class(pretrained=False).eval()
+            head = ResidualProjectionHead(encoder.feature_dim).eval()
+            visual = out_dir / "visual_v2" / backbone
+            visual.mkdir(parents=True)
+            torch.save(encoder.state_dict(), visual / "backbone.pt")
+            (visual / "training.json").write_text(json.dumps({"gallery_slide_ids": [s["slide_id"] for s in slides]}),
+                                                  encoding="utf-8")
+            data = torch.stack([image_tensor(retrieval.open_rgb(out_dir / s["image_path"]), encoder.image_size)
+                                for s in slides])
+            raw = encoder(data)
+            np.save(visual / f"{modes[0]}.npy", F.normalize(raw, dim=1).numpy())
+            for mode in modes[1:]:
+                torch.save(head.state_dict(), visual / f"{mode}.pt")
+                np.save(visual / f"{mode}.npy", head(raw).numpy())
     engine = Retriever(out_dir)
     image = out_dir / slides[1]["image_path"]
     monkeypatch.setattr(retrieval, "recognize", lambda _: OCRResult("interpolation eigenvector",
@@ -134,13 +160,14 @@ def test_end_to_end_gallery_and_empty_ocr_fallback(indexed, monkeypatch):
     results, ocr = engine.search_many(image)
     assert tuple(results) == MODES and ocr.text.startswith("interpolation")
     assert results["exp03_classroom"][0]["page_num"] == 2
+    assert results["dinov2_classroom"][0]["page_num"] == 2
     assert results["hybrid_rrf"][0]["page_num"] == 2
-    assert results["hybrid_rrf"][0]["score_label"] == "RRF 融合分"
+    assert results["hybrid_rrf"][0]["score_label"] == "自适应 RRF 融合分"
     assert results["ocr_only"][0]["matched_tokens"]
-    for tokens in ([], ["interpolation"], ["not-in-gallery", "also-absent"]):
+    for tokens in ([], ["not-in-gallery", "also-absent"]):
         monkeypatch.setattr(retrieval, "recognize", lambda _, words=tokens: OCRResult("", words, 0.01))
         fallback = engine.search(image, "hybrid_rrf")
-        assert [row["slide_id"] for row in fallback] == [row["slide_id"] for row in results["exp03_classroom"]]
+        assert fallback == results["dinov2_classroom"]
         assert all(row["score_label"] == "余弦相似度" for row in fallback)
 
 

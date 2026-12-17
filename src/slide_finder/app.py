@@ -8,10 +8,11 @@ from PIL import ImageDraw
 from .ocr_engine import open_rgb
 from .pdf_index import add_paths
 from .perspective import order_quad, rectify
-from .retriever import MODES, Retriever
+from .retriever import HYBRID_VISUAL, MODES, VISUAL_MODES, Retriever
 
 
-LABELS = dict(exp01_direct="预训练视觉", exp02_plain="普通增强", exp03_classroom="课堂增强",
+LABELS = dict(exp01_direct="ResNet 直出", exp02_plain="ResNet 普通增强", exp03_classroom="ResNet 课堂增强",
+              dinov2_direct="DINOv2 直出", dinov2_classroom="DINOv2 课堂增强",
               ocr_only="OCR 文本", hybrid_rrf="视觉 + OCR")
 CSS = """
 .gradio-container {max-width: 1550px !important; margin: 0 auto !important;}
@@ -109,8 +110,8 @@ def build_app(retriever):
                     gallery = gr.Gallery(label="课件预览", columns=3, object_fit="contain", height=310)
                     details = gr.HTML()
                     recognized = gr.Textbox(label="OCR 识别文本", interactive=False, lines=4)
-                with gr.Tab("五模式同屏对比"):
-                    compare_button = gr.Button("对比五种模式", variant="primary")
+                with gr.Tab("多模式同屏对比"):
+                    compare_button = gr.Button("对比七种模式", variant="primary")
                     outputs = []
                     with gr.Row():
                         for key in MODES:
@@ -133,8 +134,9 @@ def main():
     parser = argparse.ArgumentParser(description="启动 SlideFinder Gradio 演示")
     add_paths(parser)
     parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--hybrid-visual", choices=VISUAL_MODES, default=HYBRID_VISUAL)
     args = parser.parse_args()
-    retriever = Retriever(args.out_dir)
+    retriever = Retriever(args.out_dir, hybrid_visual=args.hybrid_visual)
     build_app(retriever).launch(server_name="127.0.0.1", server_port=args.port, css=CSS,
                                 theme=gr.themes.Soft(primary_hue="teal", neutral_hue="slate"),
                                 allowed_paths=[str(retriever.root / "index" / "pages")])

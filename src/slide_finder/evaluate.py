@@ -12,10 +12,11 @@ from scipy.stats import binomtest
 from .augmentations import classroom
 from .ocr_engine import open_rgb
 from .pdf_index import add_paths
-from .retriever import MODES, Retriever
+from .retriever import HYBRID_VISUAL, MODES, VISUAL_MODES, Retriever
 
 
-COMPARISONS = (("exp02_plain", "exp03_classroom"), ("exp03_classroom", "hybrid_rrf"))
+COMPARISONS = (("exp02_plain", "exp03_classroom"), ("dinov2_direct", "dinov2_classroom"),
+               ("ocr_only", "hybrid_rrf"), ("dinov2_classroom", "hybrid_rrf"))
 
 
 def paired_change(before, after):
@@ -65,7 +66,7 @@ def synthetic_cases(retriever, split, count, seed):
 
 def collage(path, query, truth, results):
     width, height = 540, 350
-    image = Image.new("RGB", (width * 3, height * 6), "#ecf1f6")
+    image = Image.new("RGB", (width * 3, height * (len(MODES) + 1)), "#ecf1f6")
     draw = ImageDraw.Draw(image)
     font = ImageFont.load_default(size=23)
 
@@ -87,9 +88,8 @@ def collage(path, query, truth, results):
     image.save(path)
 
 
-def evaluate(retriever, cases, title, settings, max_cases=4):
+def evaluate(retriever, cases, title, settings, destination, max_cases=4):
     start = perf_counter()
-    destination = retriever.root / "eval"
     destination.mkdir(parents=True, exist_ok=True)
     hit = {mode: {k: [] for k in (1, 3)} for mode in MODES}
     examples = {}
@@ -112,6 +112,7 @@ def evaluate(retriever, cases, title, settings, max_cases=4):
     if not total:
         raise ValueError("评测没有输入样本")
     lines = [f"# SlideFinder · {title}", "", settings, "",
+             f"融合视觉支路为 `{retriever.hybrid_visual}`。", "",
              f"检索候选库共 {len(retriever.slides)} 页。查询共 {total} 张。",
              "", "| 模式 | Top-1 | Top-3 |", "| --- | ---: | ---: |"]
     metrics, paired = {}, []
@@ -128,7 +129,7 @@ def evaluate(retriever, cases, title, settings, max_cases=4):
             lines.append(f"| {before} → {after} | Top-{k} | {result['recovered']} | "
                          f"{result['regressed']} | {result['p_value']:.6g} |")
     fallbacks = sum(record["hybrid_score"] == "余弦相似度" for record in records)
-    lines.extend(["", f"OCR 有效词元不足时，融合检索使用视觉排名，共 {fallbacks}/{total} 张。",
+    lines.extend(["", f"OCR 无索引命中时，融合检索使用视觉排名，共 {fallbacks}/{total} 张。",
                   "", "## 案例拼图", ""])
     patterns = sorted(examples, key=lambda pattern: (not (pattern[-1] and not pattern[2]),
                                                        not (pattern[2] and not pattern[1]),
@@ -142,6 +143,7 @@ def evaluate(retriever, cases, title, settings, max_cases=4):
     (destination / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (destination / "results.json").write_text(json.dumps(
         dict(title=title, settings=settings, total=total, metrics=metrics, paired=paired,
+             hybrid_visual=retriever.hybrid_visual,
              fallbacks=fallbacks, seconds=seconds, records=records),
         ensure_ascii=False, indent=2,
     ), encoding="utf-8")
@@ -149,28 +151,36 @@ def evaluate(retriever, cases, title, settings, max_cases=4):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="评测五种检索模式")
+    parser = argparse.ArgumentParser(description="评测七种检索模式")
     add_paths(parser)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--manifest", type=Path)
     source.add_argument("--synthetic-val", action="store_true")
+    source.add_argument("--synthetic-split", choices=("val", "test"))
     parser.add_argument("--split", choices=("val", "test"))
     parser.add_argument("--count", type=int, default=96)
-    parser.add_argument("--seed", type=int, default=314159)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--hybrid-visual", choices=VISUAL_MODES, default=HYBRID_VISUAL)
     args = parser.parse_args()
     if args.count < 1:
         parser.error("--count 至少为 1")
-    retriever = Retriever(args.out_dir)
-    if args.synthetic_val:
-        split = args.split or "val"
-        cases = synthetic_cases(retriever, split, args.count, args.seed)
-        title = "合成测试集（待实拍替换）"
-        settings = f"查询来自 {split} 课程，种子 {args.seed}，模拟透视、投影偏色、模糊与环境边。"
+    if args.synthetic_split and args.split:
+        parser.error("使用 --synthetic-split 时无需再传 --split")
+    retriever = Retriever(args.out_dir, hybrid_visual=args.hybrid_visual)
+    destination = retriever.root / "eval_v2"
+    if args.synthetic_val or args.synthetic_split:
+        split = args.synthetic_split or args.split or "val"
+        seed = args.seed if args.seed is not None else {"val": 314159, "test": 271828}[split]
+        cases = synthetic_cases(retriever, split, args.count, seed)
+        title = f"合成 {split} 评测"
+        settings = f"查询来自 {split} 课程，种子 {seed}，模拟透视、投影偏色、模糊与环境边。"
+        destination /= split
     else:
         cases = manifest_cases(args.manifest, retriever.slides, args.split)
         title = "真实课堂实拍评测"
         settings = f"标注表 {args.manifest.name}。"
-    evaluate(retriever, cases, title, settings)
+        destination /= f"{args.manifest.stem}-{args.split or 'all'}"
+    evaluate(retriever, cases, title, settings, destination)
 
 
 if __name__ == "__main__":

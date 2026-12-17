@@ -6,8 +6,10 @@ from torch.nn import functional as F
 from torchvision.models import ResNet18_Weights, resnet18
 
 
-VISUAL_MODES = ("exp01_direct", "exp02_plain", "exp03_classroom")
-IMAGE_SIZE = (288, 192)
+RESNET_MODES = ("exp01_direct", "exp02_plain", "exp03_classroom")
+DINO_MODES = ("dinov2_direct", "dinov2_classroom")
+VISUAL_MODES = (*RESNET_MODES, *DINO_MODES)
+IMAGE_SIZE = (384, 256)
 MEAN = torch.tensor((0.485, 0.456, 0.406)).view(3, 1, 1)
 STD = torch.tensor((0.229, 0.224, 0.225)).view(3, 1, 1)
 
@@ -20,13 +22,15 @@ def select_device():
     return torch.device("cpu")
 
 
-def image_tensor(image):
-    image = image.resize(IMAGE_SIZE, Image.Resampling.BILINEAR)
+def image_tensor(image, size=IMAGE_SIZE):
+    image = image.resize(size, Image.Resampling.BILINEAR)
     pixels = torch.from_numpy(np.array(image)).permute(2, 0, 1).float() / 255
     return (pixels - MEAN) / STD
 
 
 class FrozenResNet(nn.Module):
+    image_size = IMAGE_SIZE
+
     def __init__(self, *, pretrained=True, global_pool=False):
         super().__init__()
         net = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
@@ -43,6 +47,35 @@ class FrozenResNet(nn.Module):
     @torch.no_grad()
     def forward(self, images):
         return self.pool(self.backbone(images)).flatten(1)
+
+
+class FrozenDINOv2(nn.Module):
+    image_size = (378, 224)
+    patch_size = 14
+    feature_dim = 7 * 384
+
+    def __init__(self, *, pretrained=True):
+        super().__init__()
+        from timm import create_model
+
+        self.backbone = create_model("vit_small_patch14_dinov2.lvd142m", pretrained=pretrained,
+                                     img_size=self.image_size[::-1], num_classes=0)
+        self.backbone.requires_grad_(False).eval()
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.backbone.eval()
+        return self
+
+    @torch.no_grad()
+    def forward(self, images):
+        tokens = self.backbone.forward_features(images)
+        rows, cols = (side // self.patch_size for side in self.image_size[::-1])
+        patches = tokens[:, 1:].transpose(1, 2).reshape(len(images), -1, rows, cols)
+        pooled = F.adaptive_avg_pool2d(patches, (2, 3)).flatten(2).transpose(1, 2)
+        # 将 CLS 与每个空间区域各自归一化，避免特征范数决定各区域权重。
+        features = F.normalize(torch.cat((tokens[:, :1], pooled), dim=1), dim=2)
+        return features.flatten(1) * tokens.shape[-1] ** 0.5
 
 
 class ResidualProjectionHead(nn.Module):

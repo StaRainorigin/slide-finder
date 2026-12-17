@@ -9,10 +9,12 @@ from torch.nn import functional as F
 from .ocr_engine import open_rgb, recognize
 from .pdf_index import BM25, add_paths, load_slides
 from .perspective import rectify
-from .visual_model import VISUAL_MODES, FrozenResNet, ResidualProjectionHead, image_tensor, select_device
+from .visual_model import (DINO_MODES, RESNET_MODES, VISUAL_MODES, FrozenDINOv2, FrozenResNet,
+                           ResidualProjectionHead, image_tensor, select_device)
 
 
 MODES = (*VISUAL_MODES, "ocr_only", "hybrid_rrf")
+HYBRID_VISUAL = "dinov2_classroom"
 
 
 def ranks(scores):
@@ -22,32 +24,48 @@ def ranks(scores):
     return result
 
 
-def reciprocal_rank_fusion(visual_rank, ocr_rank, k=60):
-    return 1 / (k + visual_rank) + 1 / (k + ocr_rank)
+def ocr_weight(matched_terms, best_score, second_score):
+    if best_score <= 0:
+        return 0.0
+    # Saturate once the leader has several matches, enough BM25 evidence, and a clear lead.
+    support = min(matched_terms / 3, 1) * min(best_score / 12, 1)
+    margin = min((best_score - second_score) / best_score / 0.25, 1)
+    return support * (0.68 + 0.29 * margin)
+
+
+def reciprocal_rank_fusion(visual_rank, ocr_rank, weight, k=4):
+    return (1 - weight) / (k + visual_rank) + weight / (k + ocr_rank)
 
 
 class Retriever:
-    def __init__(self, out_dir="outputs"):
+    def __init__(self, out_dir="outputs", *, hybrid_visual=HYBRID_VISUAL):
+        if hybrid_visual not in VISUAL_MODES:
+            raise ValueError(f"无效的融合视觉模式：{hybrid_visual}")
+        self.hybrid_visual = hybrid_visual
         self.root = Path(out_dir).resolve()
         self.slides = load_slides(self.root)
         self.bm25 = BM25.load(self.root)
-        visual = self.root / "visual"
-        report = json.loads((visual / "training.json").read_text(encoding="utf-8"))
-        if report["gallery_slide_ids"] != [slide["slide_id"] for slide in self.slides]:
-            raise ValueError("视觉缓存与 PDF 索引的页面顺序不一致，请重新训练并生成缓存")
         self.device = select_device()
-        checkpoint = torch.load(visual / "backbone.pt", map_location="cpu", weights_only=True)
-        self.encoder = FrozenResNet(pretrained=False, global_pool=checkpoint["global_pool"])
-        self.encoder.load_state_dict(checkpoint["state"])
-        self.encoder.to(self.device).eval()
-        self.heads = {}
-        for mode in VISUAL_MODES[1:]:
-            head = ResidualProjectionHead(self.encoder.feature_dim)
-            head.load_state_dict(torch.load(visual / f"{mode}.pt", map_location="cpu", weights_only=True))
-            self.heads[mode] = head.to(self.device).eval()
-        self.gallery = {mode: np.load(visual / f"{mode}.npy") for mode in VISUAL_MODES}
-        if any(data.shape != (len(self.slides), self.encoder.feature_dim) for data in self.gallery.values()):
-            raise ValueError("视觉缓存维度与索引不一致")
+        self.encoders, self.heads, self.gallery = {}, {}, {}
+        slide_ids = [slide["slide_id"] for slide in self.slides]
+        for backbone, encoder_class, modes in (("resnet18", FrozenResNet, RESNET_MODES),
+                                                ("dinov2", FrozenDINOv2, DINO_MODES)):
+            visual = self.root / "visual_v2" / backbone
+            report = json.loads((visual / "training.json").read_text(encoding="utf-8"))
+            if report["gallery_slide_ids"] != slide_ids:
+                raise ValueError(f"{backbone} 缓存与 PDF 索引的页面顺序不一致，请重新生成缓存")
+            encoder = encoder_class(pretrained=False)
+            encoder.load_state_dict(torch.load(visual / "backbone.pt", map_location="cpu", weights_only=True))
+            self.encoders[modes] = encoder.to(self.device).eval()
+            for mode in modes:
+                data = np.load(visual / f"{mode}.npy")
+                if data.shape != (len(slide_ids), encoder.feature_dim):
+                    raise ValueError(f"{mode} 缓存维度与索引不一致")
+                self.gallery[mode] = data
+            for mode in modes[1:]:
+                head = ResidualProjectionHead(encoder.feature_dim)
+                head.load_state_dict(torch.load(visual / f"{mode}.pt", map_location="cpu", weights_only=True))
+                self.heads[mode] = head.to(self.device).eval()
 
     def search(self, image, mode, top_k=5, quad_points=None):
         return self.search_many(image, (mode,), top_k, quad_points)[0][mode]
@@ -61,19 +79,20 @@ class Retriever:
             image = rectify(image, quad_points)
         visual_modes = set(modes).intersection(VISUAL_MODES)
         if "hybrid_rrf" in modes:
-            visual_modes.add("exp03_classroom")
+            visual_modes.add(self.hybrid_visual)
         ocr = None
         ocr_scores, ocr_rank, matches = None, None, {}
-        effective_terms = set()
         if "ocr_only" in modes or "hybrid_rrf" in modes:
             ocr = recognize(image)
             ocr_scores, matches = self.bm25.score(ocr.tokens)
             ocr_rank = ranks(ocr_scores)
-            effective_terms = set(ocr.tokens).intersection(self.bm25.postings)
         visual_scores, visual_ranks = {}, {}
-        if visual_modes:
-            raw = self.encoder(image_tensor(image).unsqueeze(0).to(self.device))
-            for mode in visual_modes:
+        for group, encoder in self.encoders.items():
+            requested = visual_modes.intersection(group)
+            if not requested:
+                continue
+            raw = encoder(image_tensor(image, encoder.image_size).unsqueeze(0).to(self.device))
+            for mode in requested:
                 head = self.heads.get(mode)
                 embedding = head(raw) if head is not None else F.normalize(raw, dim=1)
                 visual_scores[mode] = self.gallery[mode] @ embedding[0].cpu().numpy()
@@ -86,13 +105,20 @@ class Retriever:
                 scores, label = ocr_scores, "BM25 得分"
                 text_rank = ocr_rank
             elif mode == "hybrid_rrf":
-                vis_rank = visual_ranks["exp03_classroom"]
-                text_rank = ocr_rank if effective_terms else None
-                if len(effective_terms) >= 2:
-                    scores = reciprocal_rank_fusion(vis_rank, ocr_rank)
-                    label = "RRF 融合分"
+                vis_rank = visual_ranks[self.hybrid_visual]
+                best = int(ocr_scores.argmax())
+                sorted_scores = np.sort(ocr_scores)[::-1]
+                weight = ocr_weight(len(matches.get(best, [])), sorted_scores[0],
+                                    sorted_scores[1] if len(sorted_scores) > 1 else 0)
+                if weight > 0:
+                    text_rank = ocr_rank
+                    # Equal BM25 scores share a rank. Pages without matches get no OCR credit.
+                    fusion_rank = np.where(ocr_scores > 0,
+                                           np.searchsorted(-sorted_scores, -ocr_scores) + 1, np.inf)
+                    scores = reciprocal_rank_fusion(vis_rank, fusion_rank, weight)
+                    label = "自适应 RRF 融合分"
                 else:
-                    scores, label = visual_scores["exp03_classroom"], "余弦相似度"
+                    scores, label = visual_scores[self.hybrid_visual], "余弦相似度"
             else:
                 scores, label = visual_scores[mode], "余弦相似度"
                 vis_rank = visual_ranks[mode]
@@ -122,11 +148,13 @@ def main():
     add_paths(parser)
     parser.add_argument("photo", type=Path)
     parser.add_argument("--mode", choices=MODES, default="hybrid_rrf")
+    parser.add_argument("--hybrid-visual", choices=VISUAL_MODES, default=HYBRID_VISUAL)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--quad", type=float, nargs=8, metavar="COORD")
     args = parser.parse_args()
     points = list(zip(args.quad[::2], args.quad[1::2])) if args.quad else None
-    results, ocr = Retriever(args.out_dir).search_many(args.photo, (args.mode,), args.top_k, points)
+    results, ocr = Retriever(args.out_dir, hybrid_visual=args.hybrid_visual).search_many(
+        args.photo, (args.mode,), args.top_k, points)
     print(json.dumps(dict(ocr_text=ocr.text if ocr else None, ocr_seconds=ocr.seconds if ocr else None,
                           results=results[args.mode]), ensure_ascii=False, indent=2))
 
